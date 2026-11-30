@@ -46,6 +46,7 @@ end
 
 - **[Home](index.md)** - this page.
 - **[Scene planner](scene_planner.md)** - plan by writing code or with the interactive tool.
+- **[Garage Analysis](garage_analysis.md)** - study why leaving a garage is easier than parking, compare nose-in vs. back-in, and visualize clearances and error funnels.
 - **[Walkthrough](walkthrough.md)** - an end-to-end example with code.
 - **[Examples](examples/index.md)** - runnable examples.
 - **[API Reference](api.md)** - the full public API.

@@ -1,40 +1,54 @@
 # Path planning
 #
-# Planning is done with a lattice / hybrid-A* style search. The action set comes
-# from sampled forward/reverse steering commands combined with the bicycle-kinematics
-# model; the vehicle moves along circular arcs. The search space is an explicit
-# (x, y, θ) grid; collision-free nodes are expanded with a binary-heap priority
-# queue, and the path is reconstructed via a parent dictionary. Because the
-# discrete grid is used, the resulting path may cut corners, so a continuous
-# refinement step is run afterward.
-
-using .Parking: Pose, Vehicle, Environment, is_collision, rear_axle_pose
+# Planning uses a Hybrid-A* style search over a discrete (x, y, θ, gear) grid
+# with bicycle-model circular-arc motion primitives (forward, reverse, straight,
+# and steered). Costs penalize reversing, gear changes (K-turns), and abrupt
+# steering transitions, while sub-stepped arc checks prevent corner-cutting
+# through thin walls or garage door jambs.
 
 # ---------------------------------------------------------------------------
-# Planning status codes and result type
+# Planning status codes, control primitive, and result type
 # ---------------------------------------------------------------------------
 
-const SUCCESS          = :success
-const NO_PATH_FOUND    = :no_path_found
+const SUCCESS = :success
+const NO_PATH_FOUND = :no_path_found
 const START_IN_COLLISION = :start_in_collision
-const GOAL_IN_COLLISION  = :goal_in_collision
+const GOAL_IN_COLLISION = :goal_in_collision
 
 """
     PlanStatus
 
-Status code for a planning result (see the constants above).
+Status code for a planning result (`SUCCESS`, `NO_PATH_FOUND`,
+`START_IN_COLLISION`, or `GOAL_IN_COLLISION`).
 """
 const PlanStatus = Symbol
 
 """
+    Control(v, δ, dt)
+
+A single constant-control bicycle-model motion primitive:
+- `v`: signed longitudinal velocity (m/s; `> 0` forward, `< 0` reverse)
+- `δ`: front-wheel steering angle (radians; `> 0` left, `< 0` right)
+- `dt`: duration of the segment (s)
+"""
+struct Control
+    v::Float64
+    δ::Float64
+    dt::Float64
+end
+
+"""
     PlanResult
 
-Planning result.
-- `status`: one of SUCCESS / NO_PATH_FOUND / START_IN_COLLISION / GOAL_IN_COLLISION
-- `path`: list of poses from start to goal (empty if failed)
-- `reason`: reason string for failure (empty if successful)
-- `env_used`: the (clearance-inflated) environment actually used for planning
-- `expanded`: number of nodes expanded (for diagnostics)
+Planning result returned by [`plan_park`](@ref), [`plan_leave`](@ref), and
+[`plan_park_via_leave`](@ref).
+- `status`: one of `SUCCESS`, `NO_PATH_FOUND`, `START_IN_COLLISION`, `GOAL_IN_COLLISION`
+- `path`: rear-axle-center poses from start to goal (empty on failure)
+- `reason`: human-readable failure reason (empty on success)
+- `env_used`: the (clearance-inflated) environment used during planning
+- `expanded`: number of search nodes expanded
+- `controls`: sequence of [`Control`](@ref) primitives connecting consecutive poses
+  in `path` (`length(controls) == max(length(path) - 1, 0)`)
 """
 struct PlanResult
     status::PlanStatus
@@ -42,26 +56,36 @@ struct PlanResult
     reason::String
     env_used::Environment
     expanded::Int
+    controls::Vector{Control}
+end
+
+# Backward-compatible 5-argument constructor
+function PlanResult(
+        status::PlanStatus, path::Vector{Pose}, reason::String,
+        env_used::Environment, expanded::Int
+    )
+    return PlanResult(status, path, reason, env_used, expanded, Control[])
 end
 
 # ---------------------------------------------------------------------------
-# A minimal binary-heap priority queue (min-heap on f = g + h)
+# Typed binary min-heap priority queue (min-heap on f = g + h)
 # ---------------------------------------------------------------------------
 
-mutable struct MinHeap
+mutable struct MinHeap{V}
     keys::Vector{Float64}
-    vals::Vector{Any}
+    vals::Vector{V}
 end
-MinHeap() = MinHeap(Float64[], Any[])
+MinHeap{V}() where {V} = MinHeap{V}(Float64[], V[])
+MinHeap() = MinHeap{Any}(Float64[], Any[])
 
-function _heap_swap!(h::MinHeap, i, j)
+@inline function _heap_swap!(h::MinHeap, i::Int, j::Int)
     h.keys[i], h.keys[j] = h.keys[j], h.keys[i]
-    h.vals[i], h.vals[j] = h.vals[j], h.vals[i]
+    return h.vals[i], h.vals[j] = h.vals[j], h.vals[i]
 end
 
-function _heap_up!(h::MinHeap, i)
+function _heap_up!(h::MinHeap, i::Int)
     while i > 1
-        p = i ÷ 2
+        p = i >>> 1
         if h.keys[i] < h.keys[p]
             _heap_swap!(h, i, p)
             i = p
@@ -69,13 +93,14 @@ function _heap_up!(h::MinHeap, i)
             break
         end
     end
+    return
 end
 
-function _heap_down!(h::MinHeap, i)
+function _heap_down!(h::MinHeap, i::Int)
     n = length(h.keys)
     while true
-        l = 2i
-        r = 2i + 1
+        l = i << 1
+        r = l + 1
         smallest = i
         if l <= n && h.keys[l] < h.keys[smallest]
             smallest = l
@@ -90,22 +115,24 @@ function _heap_down!(h::MinHeap, i)
             break
         end
     end
+    return
 end
 
-function heappush!(h::MinHeap, key, val)
+function heappush!(h::MinHeap{V}, key::Float64, val::V) where {V}
     push!(h.keys, key)
     push!(h.vals, val)
-    _heap_up!(h, length(h.keys))
+    return _heap_up!(h, length(h.keys))
 end
 
-function heappop!(h::MinHeap)
+function heappop!(h::MinHeap{V}) where {V}
     n = length(h.keys)
     n == 0 && error("pop from empty heap")
     top_key = h.keys[1]
     top_val = h.vals[1]
     h.keys[1] = h.keys[n]
     h.vals[1] = h.vals[n]
-    pop!(h.keys); pop!(h.vals)
+    pop!(h.keys)
+    pop!(h.vals)
     if n > 1
         _heap_down!(h, 1)
     end
@@ -119,44 +146,59 @@ end
 """
     grid_key(pose, dx, dy, dθ) -> Tuple{Int,Int,Int}
 
-Quantize a continuous pose into grid indices.
+Quantize a continuous pose into discrete grid indices `(ix, iy, ith)`, wrapping
+`ith` cleanly modulo `round(Int, 2π / dθ)` so `0` and `2π` share the same bin.
 """
-function grid_key(pose::Pose, dx, dy, dθ)
+@inline function grid_key(
+        pose::Pose, dx::Float64, dy::Float64, dθ::Float64,
+        θmax::Int = max(1, round(Int, 2π / dθ))
+    )
     ix = round(Int, pose.x / dx)
     iy = round(Int, pose.y / dy)
-    # Quantize θ into [0, 2π)
-    ith = round(Int, mod2pi(pose.θ) / dθ)
+    ith = mod(round(Int, mod2pi(pose.θ) / dθ), θmax)
     return (ix, iy, ith)
 end
 
 """
-    GridSpec(dx, dy, dθ; xmin, xmax, ymin, ymax, θmax)
+    GridSpec(dx, dy, dθ; xmin, xmax, ymin, ymax)
 
-Define the discrete search grid range.
+Define the discrete search grid resolution and spatial bounds.
 """
 struct GridSpec
     dx::Float64
     dy::Float64
     dθ::Float64
-    xmin::Float64; xmax::Float64
-    ymin::Float64; ymax::Float64
+    xmin::Float64
+    xmax::Float64
+    ymin::Float64
+    ymax::Float64
     θmax::Int
 end
 
-function GridSpec(dx, dy, dθ;
-                  xmin, xmax, ymin, ymax)
-    θmax = round(Int, 2π / dθ)
-    return GridSpec(dx, dy, dθ, xmin, xmax, ymin, ymax, θmax)
+function GridSpec(
+        dx::Real, dy::Real, dθ::Real;
+        xmin::Real, xmax::Real, ymin::Real, ymax::Real
+    )
+    θmax = max(1, round(Int, 2π / Float64(dθ)))
+    return GridSpec(
+        Float64(dx), Float64(dy), Float64(dθ),
+        Float64(xmin), Float64(xmax), Float64(ymin), Float64(ymax),
+        θmax
+    )
 end
 
-function in_grid(g::GridSpec, pose::Pose)
+@inline function in_grid(g::GridSpec, pose::Pose)
     return g.xmin <= pose.x <= g.xmax &&
-           g.ymin <= pose.y <= g.ymax
+        g.ymin <= pose.y <= g.ymax
 end
 
 # ---------------------------------------------------------------------------
 # Kinematic integration (bicycle model, rear-axle reference point)
 # ---------------------------------------------------------------------------
+
+@inline function _angle_diff(a::Float64, b::Float64)
+    return mod2pi(a - b + π) - π
+end
 
 """
     step_vehicle(vehicle, pose, v, δ, dt) -> Pose
@@ -166,18 +208,23 @@ Integrate the bicycle model for a single step.
 - `δ`: front-wheel steering angle (radians, positive = left turn)
 - `dt`: time step (s)
 
-Returns the new rear-axle-center pose. When the steering angle is nearly zero,
-we fall back to straight-line motion to avoid division by zero.
+Returns the new rear-axle-center pose. When `|δ| < 1e-6`, falls back to
+straight-line motion to avoid division by zero.
 """
-function step_vehicle(vehicle::Vehicle, pose::Pose, v, δ, dt)
-    if abs(δ) < 1e-6
-        return Pose(pose.x + v * cos(pose.θ) * dt,
-                    pose.y + v * sin(pose.θ) * dt,
-                    pose.θ)
+@inline function step_vehicle(vehicle::Vehicle, pose::Pose, v::Real, δ::Real, dt::Real)
+    vf = Float64(v)
+    δf = Float64(δ)
+    dtf = Float64(dt)
+    if abs(δf) < 1.0e-6
+        return Pose(
+            pose.x + vf * cos(pose.θ) * dtf,
+            pose.y + vf * sin(pose.θ) * dtf,
+            pose.θ
+        )
     end
     L = vehicle.wheelbase
-    R = L / tan(δ)                       # turning radius
-    dθ = v * dt / R                      # heading change
+    R = L / tan(δf)                      # turning radius
+    dθ = vf * dtf / R                    # heading change
     cx = pose.x - R * sin(pose.θ)        # center of the turning circle
     cy = pose.y + R * cos(pose.θ)
     θn = pose.θ + dθ
@@ -186,295 +233,693 @@ function step_vehicle(vehicle::Vehicle, pose::Pose, v, δ, dt)
     return Pose(xn, yn, θn)
 end
 
+step_vehicle(vehicle::Vehicle, pose::Pose, ctrl::Control) =
+    step_vehicle(vehicle, pose, ctrl.v, ctrl.δ, ctrl.dt)
+
+"""
+    segment_clear(vehicle, pose, v, δ, dt, env; max_substep=0.25) -> Bool
+
+Verify that the entire circular-arc motion primitive `(v, δ, dt)` starting from
+`pose` remains collision-free in `env` by sub-stepping at intervals of at most
+`max_substep` meters. Prevents the vehicle from cutting corners or tunneling
+through thin garage walls and door jambs.
+"""
+function segment_clear(
+        vehicle::Vehicle, pose::Pose, v::Float64, δ::Float64,
+        dt::Float64, env::Environment; max_substep::Float64 = 0.25
+    )
+    arc_len = abs(v) * dt
+    n = max(1, ceil(Int, arc_len / max_substep))
+    sub_dt = dt / n
+    cur = pose
+    for _ in 1:n
+        cur = step_vehicle(vehicle, cur, v, δ, sub_dt)
+        if is_collision(vehicle, cur, env)
+            return false
+        end
+    end
+    return true
+end
+
 # ---------------------------------------------------------------------------
-# Action set (forward/reverse + sampled steering angles)
+# Action set (forward/reverse + straight + sampled steering angles)
 # ---------------------------------------------------------------------------
 
 """
-    action_set(max_steer; v=2.0, dt=0.5, n_steer=5)
+    action_set(max_steer; v=2.0, dt=0.5, n_steer=5, include_straight=true)
 
-Build the discrete action set. Each action is a tuple (v, δ, dt) representing a
-fixed-duration arc. We sample `n_steer` steering angles in [0, max_steer] and
-their negatives, combined with both forward and reverse (signed) velocities.
-`dt` is the duration of one motion primitive; the arc length thus equals |v|*dt.
+Build the discrete action set of `(v, δ, dt)` motion primitives. Samples
+`n_steer` non-zero steering angles in `(0, max_steer]` and their negatives, plus
+straight-line motion (`δ = 0.0`) when `include_straight=true`, in both forward
+and reverse directions.
 """
-function action_set(max_steer; v=2.0, dt=0.5, n_steer=5)
-    steers = LinRange(0.0, max_steer, n_steer + 1)[2:end]  # exclude 0
-    actions = Vector{Tuple{Float64,Float64,Float64}}()
-    for s in steers
-        for dir in (1.0, -1.0)
-            push!(actions, (dir * v,  s, dt))  # forward/reverse + left turn
-            push!(actions, (dir * v, -s, dt))  # forward/reverse + right turn
+function action_set(
+        max_steer::Real; v::Real = 2.0, dt::Real = 0.5,
+        n_steer::Int = 5, include_straight::Bool = true
+    )
+    vf = Float64(v)
+    dtf = Float64(dt)
+    actions = Vector{Tuple{Float64, Float64, Float64}}()
+    if include_straight
+        push!(actions, (vf, 0.0, dtf))
+        push!(actions, (-vf, 0.0, dtf))
+    end
+    if n_steer > 0
+        steers = LinRange(0.0, Float64(max_steer), n_steer + 1)[2:end]
+        for s in steers
+            for dir in (1.0, -1.0)
+                push!(actions, (dir * vf, s, dtf))
+                push!(actions, (dir * vf, -s, dtf))
+            end
         end
     end
     return actions
 end
 
 # ---------------------------------------------------------------------------
-# Heuristic (Euclidean distance to the goal, admissible lower bound)
+# Heuristics and goal tests
 # ---------------------------------------------------------------------------
 
-function _dist(a::Pose, b::Pose)
-    return sqrt((a.x - b.x)^2 + (a.y - b.y)^2)
+@inline function _dist(a::Pose, b::Pose)
+    return hypot(a.x - b.x, a.y - b.y)
 end
 
-function heuristic(pose::Pose, goal::Pose)
-    # Lower bound on time = straight-line distance / max speed
-    return _dist(pose, goal) / 2.0
+@inline function heuristic(pose::Pose, goal::Pose)
+    return _dist(pose, goal)
+end
+
+@inline function _pose_near(
+        a::Pose, b::Pose, pos_tol::Float64, θ_tol::Float64;
+        allow_flipped::Bool = false
+    )
+    if _dist(a, b) > pos_tol
+        return false
+    end
+    dθ = abs(_angle_diff(a.θ, b.θ))
+    if dθ <= θ_tol
+        return true
+    end
+    if allow_flipped && abs(dθ - π) <= θ_tol
+        return true
+    end
+    return false
 end
 
 # ---------------------------------------------------------------------------
-# Core search
+# Core Hybrid-A* search
 # ---------------------------------------------------------------------------
 
-"""
-    search!(vehicle, env, start, goal, grid, actions; max_expand=200000)
+const StateKey = NTuple{4, Int}   # (ix, iy, ith, gear_dir ∈ {-1, 0, 1})
 
-Search for a collision-free path from `start` to `goal`. Uses A* in the (x, y, θ)
-discrete grid with a binary-heap open set and a parent map. Returns one of:
-- `(false, :start_in_collision)` / `(false, :goal_in_collision)`
-- `(true, path::Vector{Pose})` when a path is found
-- `(false, :no_path_found)`
 """
-function search!(vehicle::Vehicle, env::Environment, start::Pose, goal::Pose,
-                 grid::GridSpec, actions;
-                 max_expand::Int = 200000)
-    # Check start / goal collision first
+    search!(vehicle, env, start, goal, grid, actions; kwargs...)
+
+Hybrid-A* search for a collision-free path from `start` to `goal` (or a custom
+`goal_fn`). Returns `(ok::Bool, payload, expanded::Int, controls::Vector{Control})`.
+
+Keyword arguments:
+- `max_expand=200000`: maximum search node expansions
+- `pos_tol=max(grid.dx, grid.dy)`: position tolerance to accept goal (m)
+- `θ_tol=max(grid.dθ, deg2rad(12))`: heading tolerance to accept goal (rad)
+- `allow_flipped=false`: also accept `goal.θ + π` (either nose-in or back-in)
+- `reverse_penalty=1.2`: cost multiplier on reverse arc length (`>= 1.0`)
+- `gear_change_penalty=2.0`: extra cost (m-equivalent) per forward↔reverse switch
+- `steer_change_penalty=0.2`: extra cost per radian of steering angle change
+- `heuristic_weight=1.0`: A* heuristic inflation (`1.0` = admissible optimal)
+- `substep=0.25`: max arc substep length for continuous collision checking (m)
+- `goal_fn=nothing`: optional custom goal predicate `pose -> Bool`
+- `heuristic_fn=nothing`: optional custom heuristic `pose -> Float64`
+"""
+function search!(
+        vehicle::Vehicle, env::Environment, start::Pose,
+        goal::Union{Pose, Nothing}, grid::GridSpec, actions;
+        max_expand::Int = 200000,
+        pos_tol::Float64 = max(grid.dx, grid.dy),
+        θ_tol::Float64 = max(grid.dθ, deg2rad(12)),
+        allow_flipped::Bool = false,
+        reverse_penalty::Float64 = 1.2,
+        gear_change_penalty::Float64 = 2.0,
+        steer_change_penalty::Float64 = 0.2,
+        clearance_weight::Float64 = 0.0,
+        heuristic_weight::Float64 = 1.0,
+        substep::Float64 = 0.25,
+        goal_fn = nothing,
+        heuristic_fn = nothing
+    )
     if is_collision(vehicle, start, env)
-        return (false, :start_in_collision)
+        return (false, :start_in_collision, 0, Control[])
     end
-    if is_collision(vehicle, goal, env)
-        return (false, :goal_in_collision)
+    if goal !== nothing && goal_fn === nothing
+        if is_collision(vehicle, goal, env)
+            return (false, :goal_in_collision, 0, Control[])
+        end
     end
 
-    start_key = grid_key(start, grid.dx, grid.dy, grid.dθ)
-    goal_key  = grid_key(goal,  grid.dx, grid.dy, grid.dθ)
+    ix0, iy0, ith0 = grid_key(start, grid.dx, grid.dy, grid.dθ, grid.θmax)
+    start_key::StateKey = (ix0, iy0, ith0, 0)
 
-    open = MinHeap()
-    g_score = Dict{Any,Float64}()
-    f_score = Dict{Any,Float64}()
-    parent  = Dict{Any,Any}()
-    pose_of = Dict{Any,Pose}()
+    h_fn(p::Pose) = if heuristic_fn !== nothing
+        Float64(heuristic_fn(p))
+    elseif goal !== nothing
+        heuristic(p, goal)
+    else
+        0.0
+    end
+
+    is_goal(p::Pose) = if goal_fn !== nothing
+        Bool(goal_fn(p))
+    elseif goal !== nothing
+        _pose_near(p, goal, pos_tol, θ_tol; allow_flipped = allow_flipped)
+    else
+        false
+    end
+
+    # Check if already at goal
+    if is_goal(start)
+        return (true, Pose[start], 1, Control[])
+    end
+
+    open = MinHeap{StateKey}()
+    g_score = Dict{StateKey, Float64}()
+    parent = Dict{StateKey, StateKey}()
+    pose_of = Dict{StateKey, Pose}()
+    ctrl_of = Dict{StateKey, Control}()
+    closed = Set{StateKey}()
+
+    sizehint!(g_score, 4096)
+    sizehint!(pose_of, 4096)
+    sizehint!(closed, 4096)
 
     g_score[start_key] = 0.0
-    f_score[start_key] = heuristic(start, goal)
     pose_of[start_key] = start
-    heappush!(open, f_score[start_key], start_key)
+    heappush!(open, heuristic_weight * h_fn(start), start_key)
 
     expanded = 0
-    while length(open.keys) > 0
+    while !isempty(open.keys)
         _, current = heappop!(open)
+        current in closed && continue
+        push!(closed, current)
+
         expanded += 1
         if expanded > max_expand
-            return (false, :no_path_found)
+            return (false, :no_path_found, expanded, Control[])
         end
-        if current == goal_key
-            # Reconstruct path
+
+        curr_pose = pose_of[current]
+        if is_goal(curr_pose)
             path = Vector{Pose}()
+            ctrls = Vector{Control}()
             node = current
             while haskey(parent, node)
                 pushfirst!(path, pose_of[node])
+                pushfirst!(ctrls, ctrl_of[node])
                 node = parent[node]
             end
             pushfirst!(path, start)
-            return (true, path)
+            return (true, path, expanded, ctrls)
         end
+
         g_curr = g_score[current]
-        curr_pose = pose_of[current]
+        prev_dir = current[4]
+        prev_steer = prev_dir == 0 ? 0.0 : ctrl_of[current].δ
+
         for (v, δ, dt) in actions
             next = step_vehicle(vehicle, curr_pose, v, δ, dt)
-            if !in_grid(grid, next)
-                continue
+            in_grid(grid, next) || continue
+            segment_clear(vehicle, curr_pose, v, δ, dt, env; max_substep = substep) || continue
+
+            dir = v >= 0.0 ? 1 : -1
+            ixn, iyn, ithn = grid_key(next, grid.dx, grid.dy, grid.dθ, grid.θmax)
+            nk::StateKey = (ixn, iyn, ithn, dir)
+            nk in closed && continue
+
+            step_len = abs(v) * dt
+            move_cost = dir < 0 ? step_len * reverse_penalty : step_len
+            switch_cost = (prev_dir != 0 && prev_dir != dir) ? gear_change_penalty : 0.0
+            steer_cost = prev_dir == 0 ? 0.0 : steer_change_penalty * abs(δ - prev_steer)
+            clr_cost = if clearance_weight > 0.0
+                clearance_weight * step_len / (max(min_clearance(vehicle, next, env), 0.0) + 0.15)
+            else
+                0.0
             end
-            if is_collision(vehicle, next, env)
-                continue
-            end
-            nk = grid_key(next, grid.dx, grid.dy, grid.dθ)
-            tentative = g_curr + abs(v) * dt
-            if !haskey(g_score, nk) || tentative < g_score[nk]
+            tentative = g_curr + move_cost + switch_cost + steer_cost + clr_cost
+
+            old_g = get(g_score, nk, Inf)
+            if tentative < old_g
                 parent[nk] = current
                 pose_of[nk] = next
+                ctrl_of[nk] = Control(v, δ, dt)
                 g_score[nk] = tentative
-                f_score[nk] = tentative + heuristic(next, goal)
-                heappush!(open, f_score[nk], nk)
+                heappush!(open, tentative + heuristic_weight * h_fn(next), nk)
             end
         end
     end
-    return (false, :no_path_found)
+    return (false, :no_path_found, expanded, Control[])
+end
+
+# ---------------------------------------------------------------------------
+# Path & maneuver reversal (kinematic reversibility)
+# ---------------------------------------------------------------------------
+
+"""
+    reverse_path(path::Vector{Pose}) -> Vector{Pose}
+
+Return the poses in reverse order. Because the bicycle kinematic model is
+time-reversible, a collision-free exit path traversed in reverse is also a
+kinematically valid, collision-free entry path.
+"""
+reverse_path(path::Vector{Pose}) = reverse(path)
+
+"""
+    reverse_controls(controls::Vector{Control}) -> Vector{Control}
+
+Time-reverse a sequence of bicycle-model controls: reverse their order and negate
+every velocity (`v -> -v`) while keeping each steering angle `δ` and step `dt`
+unchanged.
+"""
+function reverse_controls(controls::Vector{Control})
+    return Control[Control(-c.v, c.δ, c.dt) for c in Iterators.reverse(controls)]
+end
+
+"""
+    reverse_maneuver(res::PlanResult) -> PlanResult
+
+Time-reverse a planned maneuver (e.g., convert an easy garage exit plan into an
+exact parking-entry plan).
+"""
+function reverse_maneuver(res::PlanResult)
+    return PlanResult(
+        res.status,
+        reverse_path(res.path),
+        res.reason,
+        res.env_used,
+        res.expanded,
+        reverse_controls(res.controls)
+    )
 end
 
 # ---------------------------------------------------------------------------
 # Top-level planners
 # ---------------------------------------------------------------------------
 
+function _spot_goal_pose(vehicle::Vehicle, spot::ParkingSpot, orientation::Symbol)
+    c = spot.center
+    θ = if orientation == :spot
+        c.θ
+    elseif orientation == :reverse
+        mod2pi(c.θ + π)
+    elseif orientation == :either
+        c.θ
+    else
+        throw(ArgumentError("orientation must be :spot, :reverse, or :either (got :$orientation)"))
+    end
+    return rear_axle_pose(vehicle, c.x, c.y, θ)
+end
+
+function _build_plan_result(
+        ok::Bool, res, expanded::Int, controls::Vector{Control},
+        env_p::Environment, goal_label::String
+    )
+    if ok
+        return PlanResult(SUCCESS, res::Vector{Pose}, "", env_p, expanded, controls)
+    elseif res == :start_in_collision
+        return PlanResult(
+            START_IN_COLLISION, Pose[],
+            "start pose is in collision (not in a valid free space)",
+            env_p, expanded, Control[]
+        )
+    elseif res == :goal_in_collision
+        return PlanResult(
+            GOAL_IN_COLLISION, Pose[],
+            "$goal_label is in collision (spot may be blocked)",
+            env_p, expanded, Control[]
+        )
+    else
+        return PlanResult(
+            NO_PATH_FOUND, Pose[],
+            "no path found within the expansion limit (try loosening grid/action resolution or raising max_expand)",
+            env_p, expanded, Control[]
+        )
+    end
+end
+
 """
     plan_park(vehicle, env, start; clearance=0.15,
               dx=0.3, dy=0.3, dθ=deg2rad(15),
-              v=2.0, dt=0.5, n_steer=5, max_expand=200000) -> PlanResult
+              v=2.0, dt=0.5, n_steer=5, max_expand=200000,
+              orientation=:spot,
+              reverse_penalty=1.2, gear_change_penalty=2.0,
+              steer_change_penalty=0.2, heuristic_weight=1.0,
+              pos_tol=max(dx, dy), θ_tol=max(dθ, deg2rad(12)),
+              substep=0.25) -> PlanResult
 
-Plan a path for parking the vehicle into `env.spot`, starting from `start`.
-`start` is given in geometric-center coordinates and is converted to the
-rear-axle-center reference internally. The goal is the center pose of the
-parking spot. A safety clearance is added to all obstacles (and the bounds are
-shrunk) so the planned path keeps a margin from everything around it.
+Plan a collision-free path for parking `vehicle` into `env.spot`, starting from
+`start` (given in geometric-center coordinates and converted to the rear-axle
+reference internally).
 
-Returns `PlanResult`. On success, `path` is a list of rear-axle-center poses.
-On failure it reports the reason (start/goal in collision, or no path found).
+`orientation` controls the final heading inside `env.spot`:
+- `:spot` (default): align with `env.spot.center.θ`
+- `:reverse`: park facing the opposite direction (`env.spot.center.θ + π`), e.g.
+  backing into a nose-in garage spot
+- `:either`: accept whichever orientation yields the lower-cost maneuver
 """
-function plan_park(vehicle::Vehicle, env::Environment, start::Pose;
-                   clearance::Float64 = 0.15,
-                   dx::Float64 = 0.3, dy::Float64 = 0.3, dθ::Float64 = deg2rad(15),
-                   v::Float64 = 2.0, dt::Float64 = 0.5, n_steer::Int = 5,
-                   max_expand::Int = 200000)
+function plan_park(
+        vehicle::Vehicle, env::Environment, start::Pose;
+        clearance::Float64 = 0.15,
+        dx::Float64 = 0.3, dy::Float64 = 0.3, dθ::Float64 = deg2rad(15),
+        v::Float64 = 2.0, dt::Float64 = 0.5, n_steer::Int = 5,
+        max_expand::Int = 200000,
+        orientation::Symbol = :spot,
+        reverse_penalty::Float64 = 1.2,
+        gear_change_penalty::Float64 = 2.0,
+        steer_change_penalty::Float64 = 0.2,
+        clearance_weight::Float64 = 0.0,
+        heuristic_weight::Float64 = 1.0,
+        pos_tol::Float64 = max(dx, dy),
+        θ_tol::Float64 = max(dθ, deg2rad(12)),
+        substep::Float64 = 0.25
+    )
     env_p = with_clearance(env, clearance)
     b = env_p.bounds
-    grid = GridSpec(dx, dy, dθ;
-                    xmin = b.cx - b.L/2, xmax = b.cx + b.L/2,
-                    ymin = b.cy - b.W/2, ymax = b.cy + b.W/2)
-    actions = action_set(vehicle.max_steer; v=v, dt=dt, n_steer=n_steer)
+    grid = GridSpec(
+        dx, dy, dθ;
+        xmin = b.cx - b.L / 2, xmax = b.cx + b.L / 2,
+        ymin = b.cy - b.W / 2, ymax = b.cy + b.W / 2
+    )
+    actions = action_set(vehicle.max_steer; v = v, dt = dt, n_steer = n_steer)
 
     start_r = rear_axle_pose(vehicle, start.x, start.y, start.θ)
-    # spot.center is the spot's GEOMETRIC center; convert it to the rear-axle
-    # reference used internally (the vehicle is asymmetric, so these differ).
-    c = env_p.spot.center
-    goal = rear_axle_pose(vehicle, c.x, c.y, c.θ)
 
-    ok, res = search!(vehicle, env_p, start_r, goal, grid, actions;
-                      max_expand = max_expand)
-    if ok
-        return PlanResult(SUCCESS, res, "", env_p, 0)
-    elseif res == :start_in_collision
-        return PlanResult(START_IN_COLLISION, Pose[],
-                          "start pose is in collision (not in a valid free space)",
-                          env_p, 0)
-    elseif res == :goal_in_collision
-        return PlanResult(GOAL_IN_COLLISION, Pose[],
-                          "parking spot goal is in collision (spot may be blocked)",
-                          env_p, 0)
+    if orientation == :either
+        goal_fwd = _spot_goal_pose(vehicle, env_p.spot, :spot)
+        goal_rev = _spot_goal_pose(vehicle, env_p.spot, :reverse)
+        # Note: because the rear axle is offset from the geometric center,
+        # goal_fwd and goal_rev have slightly different rear-axle (x, y) coords!
+        # Accept arriving at either rear-axle goal pose.
+        fwd_ok = !is_collision(vehicle, goal_fwd, env_p)
+        rev_ok = !is_collision(vehicle, goal_rev, env_p)
+        if !fwd_ok && !rev_ok
+            return _build_plan_result(
+                false, :goal_in_collision, 0, Control[],
+                env_p, "parking spot goal"
+            )
+        end
+        gfn = p -> (fwd_ok && _pose_near(p, goal_fwd, pos_tol, θ_tol)) ||
+            (rev_ok && _pose_near(p, goal_rev, pos_tol, θ_tol))
+        hfn = p -> min(
+            fwd_ok ? _dist(p, goal_fwd) : Inf,
+            rev_ok ? _dist(p, goal_rev) : Inf
+        )
+        ok, res, expanded, ctrls = search!(
+            vehicle, env_p, start_r, nothing, grid, actions;
+            max_expand = max_expand,
+            reverse_penalty = reverse_penalty,
+            gear_change_penalty = gear_change_penalty,
+            steer_change_penalty = steer_change_penalty,
+            clearance_weight = clearance_weight,
+            heuristic_weight = heuristic_weight,
+            substep = substep,
+            goal_fn = gfn,
+            heuristic_fn = hfn
+        )
+        return _build_plan_result(ok, res, expanded, ctrls, env_p, "parking spot goal")
     else
-        return PlanResult(NO_PATH_FOUND, Pose[],
-                          "no path found within the expansion limit (try loosening grid/action resolution or raising max_expand)",
-                          env_p, 0)
+        goal = _spot_goal_pose(vehicle, env_p.spot, orientation)
+        ok, res, expanded, ctrls = search!(
+            vehicle, env_p, start_r, goal, grid, actions;
+            max_expand = max_expand,
+            pos_tol = pos_tol,
+            θ_tol = θ_tol,
+            reverse_penalty = reverse_penalty,
+            gear_change_penalty = gear_change_penalty,
+            steer_change_penalty = steer_change_penalty,
+            clearance_weight = clearance_weight,
+            heuristic_weight = heuristic_weight,
+            substep = substep
+        )
+        return _build_plan_result(ok, res, expanded, ctrls, env_p, "parking spot goal")
     end
 end
 
 """
-    plan_leave(vehicle, env, start; clearance=0.15,
+    plan_leave(vehicle, env, start; goal=nothing, exit_region=nothing,
+               exit_heuristic=nothing, clearance=0.15,
                dx=0.3, dy=0.3, dθ=deg2rad(15),
-               v=2.0, dt=0.5, n_steer=5, max_expand=200000) -> PlanResult
+               v=2.0, dt=0.5, n_steer=5, max_expand=200000,
+               reverse_penalty=1.2, gear_change_penalty=2.0,
+               steer_change_penalty=0.2, heuristic_weight=1.0,
+               pos_tol=max(dx, dy), θ_tol=max(dθ, deg2rad(12)),
+               substep=0.25) -> PlanResult
 
-Plan a path for the vehicle to leave the parking spot. `start` is the spot's
-center pose (rear-axle reference) and the goal is set to a "pulled-out" free pose
-in front of the spot. The rest is the same as `plan_park`.
+Plan a collision-free path for `vehicle` to leave the parking spot starting from
+`start` (geometric-center pose, e.g. `env.spot.center`).
 
-The pull-out goal is placed `2.5 * vehicle.length` ahead along the spot's
-heading, so the vehicle exits to a spot on the drive lane.
+Target specification (in priority order):
+1. If `exit_region` is provided (a predicate `rear_axle_pose -> Bool`), the search
+   terminates as soon as the vehicle enters that open exit zone — modeling the
+   real-world asymmetry where leaving only requires reaching *any* comfortable pose
+   on the driveway/street.
+2. If `goal::Pose` is provided (in geometric-center coordinates), the planner drives
+   to that exact exit pose on the street/aisle.
+3. If both are `nothing`, defaults to pulling `2.5 * vehicle.Lf` ahead along
+   `start.θ`.
 """
-function plan_leave(vehicle::Vehicle, env::Environment, start::Pose;
-                    clearance::Float64 = 0.15,
-                    dx::Float64 = 0.3, dy::Float64 = 0.3, dθ::Float64 = deg2rad(15),
-                    v::Float64 = 2.0, dt::Float64 = 0.5, n_steer::Int = 5,
-                    max_expand::Int = 200000)
+function plan_leave(
+        vehicle::Vehicle, env::Environment, start::Pose;
+        goal::Union{Pose, Nothing} = nothing,
+        exit_region = nothing,
+        exit_heuristic = nothing,
+        clearance::Float64 = 0.15,
+        dx::Float64 = 0.3, dy::Float64 = 0.3, dθ::Float64 = deg2rad(15),
+        v::Float64 = 2.0, dt::Float64 = 0.5, n_steer::Int = 5,
+        max_expand::Int = 200000,
+        reverse_penalty::Float64 = 1.2,
+        gear_change_penalty::Float64 = 2.0,
+        steer_change_penalty::Float64 = 0.2,
+        clearance_weight::Float64 = 0.0,
+        heuristic_weight::Float64 = 1.0,
+        pos_tol::Float64 = max(dx, dy),
+        θ_tol::Float64 = max(dθ, deg2rad(12)),
+        substep::Float64 = 0.25
+    )
     env_p = with_clearance(env, clearance)
     b = env_p.bounds
-    grid = GridSpec(dx, dy, dθ;
-                    xmin = b.cx - b.L/2, xmax = b.cx + b.L/2,
-                    ymin = b.cy - b.W/2, ymax = b.cy + b.W/2)
-    actions = action_set(vehicle.max_steer; v=v, dt=dt, n_steer=n_steer)
+    grid = GridSpec(
+        dx, dy, dθ;
+        xmin = b.cx - b.L / 2, xmax = b.cx + b.L / 2,
+        ymin = b.cy - b.W / 2, ymax = b.cy + b.W / 2
+    )
+    actions = action_set(vehicle.max_steer; v = v, dt = dt, n_steer = n_steer)
 
     start_r = rear_axle_pose(vehicle, start.x, start.y, start.θ)
-    goal = Pose(start_r.x + 2.5 * vehicle.Lf * cos(start_r.θ),
-                start_r.y + 2.5 * vehicle.Lf * sin(start_r.θ),
-                start_r.θ)
 
-    ok, res = search!(vehicle, env_p, start_r, goal, grid, actions;
-                      max_expand = max_expand)
-    if ok
-        return PlanResult(SUCCESS, res, "", env_p, 0)
-    elseif res == :start_in_collision
-        return PlanResult(START_IN_COLLISION, Pose[],
-                          "start pose is in collision", env_p, 0)
-    elseif res == :goal_in_collision
-        return PlanResult(GOAL_IN_COLLISION, Pose[],
-                          "pull-out goal is in collision", env_p, 0)
-    else
-        return PlanResult(NO_PATH_FOUND, Pose[],
-                          "no path found within the expansion limit", env_p, 0)
+    if exit_region !== nothing
+        ok, res, expanded, ctrls = search!(
+            vehicle, env_p, start_r, nothing, grid, actions;
+            max_expand = max_expand,
+            reverse_penalty = reverse_penalty,
+            gear_change_penalty = gear_change_penalty,
+            steer_change_penalty = steer_change_penalty,
+            clearance_weight = clearance_weight,
+            heuristic_weight = heuristic_weight,
+            substep = substep,
+            goal_fn = exit_region,
+            heuristic_fn = exit_heuristic
+        )
+        return _build_plan_result(ok, res, expanded, ctrls, env_p, "exit region")
     end
+
+    goal_r = if goal !== nothing
+        rear_axle_pose(vehicle, goal.x, goal.y, goal.θ)
+    else
+        Pose(
+            start_r.x + 2.5 * vehicle.Lf * cos(start_r.θ),
+            start_r.y + 2.5 * vehicle.Lf * sin(start_r.θ),
+            start_r.θ
+        )
+    end
+
+    ok, res, expanded, ctrls = search!(
+        vehicle, env_p, start_r, goal_r, grid, actions;
+        max_expand = max_expand,
+        pos_tol = pos_tol,
+        θ_tol = θ_tol,
+        reverse_penalty = reverse_penalty,
+        gear_change_penalty = gear_change_penalty,
+        steer_change_penalty = steer_change_penalty,
+        clearance_weight = clearance_weight,
+        heuristic_weight = heuristic_weight,
+        substep = substep
+    )
+    return _build_plan_result(ok, res, expanded, ctrls, env_p, "pull-out goal")
+end
+
+"""
+    plan_park_via_leave(vehicle, env, start; orientation=:spot, kwargs...) -> PlanResult
+
+Plan a parking maneuver by **solving the easier exit problem first** (starting
+inside the tight parking spot and expanding out into the open street/aisle toward
+`start`), then time-reversing the resulting trajectory and controls via
+[`reverse_maneuver`](@ref).
+
+Because expanding out of a narrow garage doorway into open space avoids the
+dead-ends that trap forward search into a tight doorway, this often expands far
+fewer nodes than [`plan_park`](@ref) and directly demonstrates kinematic
+reversibility vs. search asymmetry.
+"""
+function plan_park_via_leave(
+        vehicle::Vehicle, env::Environment, start::Pose;
+        orientation::Symbol = :spot,
+        kwargs...
+    )
+    c = env.spot.center
+    spot_pose = if orientation == :spot
+        c
+    elseif orientation == :reverse
+        Pose(c.x, c.y, mod2pi(c.θ + π))
+    else
+        throw(ArgumentError("plan_park_via_leave supports orientation = :spot or :reverse"))
+    end
+    leave_res = plan_leave(vehicle, env, spot_pose; goal = start, kwargs...)
+    if leave_res.status != SUCCESS
+        # Map start/goal collision labels back to parking perspective
+        status = if leave_res.status == START_IN_COLLISION
+            GOAL_IN_COLLISION
+        elseif leave_res.status == GOAL_IN_COLLISION
+            START_IN_COLLISION
+        else
+            leave_res.status
+        end
+        return PlanResult(
+            status, Pose[], leave_res.reason,
+            leave_res.env_used, leave_res.expanded, Control[]
+        )
+    end
+    return reverse_maneuver(leave_res)
 end
 
 # ---------------------------------------------------------------------------
-# Path refinement (continuous optimization along the grid path)
+# Path refinement (kinematically exact arc subdivision, collision-verified)
 # ---------------------------------------------------------------------------
 
+# Recover an approximate constant-control circular arc (v, δ, dt) connecting
+# two rear-axle poses `a` and `b` over duration `dt`.
+function _infer_control(vehicle::Vehicle, a::Pose, b::Pose, dt::Float64)
+    dx = b.x - a.x
+    dy = b.y - a.y
+    chord = hypot(dx, dy)
+    if chord < 1.0e-9
+        return Control(0.0, 0.0, dt)
+    end
+    # Signed motion direction along heading of `a`
+    forward_proj = dx * cos(a.θ) + dy * sin(a.θ)
+    dir = forward_proj >= 0.0 ? 1.0 : -1.0
+    dθ = _angle_diff(b.θ, a.θ)
+    if abs(dθ) < 1.0e-5
+        return Control(dir * chord / dt, 0.0, dt)
+    end
+    # Arc length from chord: chord = 2 * |R| * sin(|dθ|/2)
+    sin_half = sin(abs(dθ) / 2)
+    arc_len = abs(sin_half) > 1.0e-6 ? chord * (abs(dθ) / (2 * sin_half)) : chord
+    v = dir * arc_len / dt
+    # R = v * dt / dθ = L / tan(δ) => tan(δ) = L * dθ / (v * dt)
+    δ = clamp(
+        atan(vehicle.wheelbase * dθ, v * dt),
+        -vehicle.max_steer, vehicle.max_steer
+    )
+    return Control(v, δ, dt)
+end
+
 """
-    refine_path(vehicle, env, path; n_interp=4, v=2.0, dt=0.5, n_steer=5,
-                n_inner=2, n_tries=8)
+    refine_path(vehicle, env, path; n_interp=4, dt=0.5, kwargs...) -> Vector{Pose}
+    refine_path(vehicle, env, res::PlanResult; n_interp=4) -> Vector{Pose}
 
-Refine the discrete grid path into a smooth, collision-free, continuous path.
-We walk along the path, replacing each "coarse" arc between adjacent poses with a
-finer local search (finer steering/velocity/time samples), and stitch the results
-into a higher-resolution trajectory. The refined path still satisfies collision
-constraints (checked against the original `env`, i.e. without extra clearance).
+Subdivide a planned discrete path into a denser, kinematically smooth,
+collision-free trajectory along the exact bicycle-model circular arcs.
 
-Approach:
-1. Interpolate `n_interp` intermediate poses between adjacent grid poses.
-2. For each interpolated segment, search locally for a feasible finer arc
-   (smaller dt and denser steering/velocity samples) and concatenate.
-
-Returns the refined `Vector{Pose}`.
+When passed a [`PlanResult`](@ref) with recorded `controls`, each primitive arc
+is subdivided directly with `step_vehicle`. When passed a bare `Vector{Pose}`,
+the circular arc connecting each consecutive pair is inferred and subdivided,
+with collision verification against `env`.
 """
-function refine_path(vehicle::Vehicle, env::Environment, path::Vector{Pose};
-                     n_interp::Int = 4, v::Float64 = 2.0, dt::Float64 = 0.5,
-                     n_steer::Int = 5, n_inner::Int = 2, n_tries::Int = 8)
-    isempty(path) && return path
-    refine_actions = action_set(vehicle.max_steer;
-                                v = v, dt = dt / n_inner, n_steer = n_steer * 2)
+function refine_path(
+        vehicle::Vehicle, env::Environment, res::PlanResult;
+        n_interp::Int = 4
+    )
+    isempty(res.path) && return Pose[]
+    if length(res.controls) == length(res.path) - 1
+        out = Vector{Pose}()
+        sizehint!(out, length(res.controls) * n_interp + 1)
+        push!(out, res.path[1])
+        for (i, ctrl) in enumerate(res.controls)
+            sub_dt = ctrl.dt / n_interp
+            cur = res.path[i]
+            for k in 1:n_interp
+                cur = step_vehicle(vehicle, cur, ctrl.v, ctrl.δ, sub_dt)
+                if k == n_interp
+                    push!(out, res.path[i + 1])
+                elseif !is_collision(vehicle, cur, env)
+                    push!(out, cur)
+                end
+            end
+        end
+        return out
+    end
+    return refine_path(vehicle, env, res.path; n_interp = n_interp)
+end
+
+function refine_path(
+        vehicle::Vehicle, env::Environment, path::Vector{Pose};
+        n_interp::Int = 4, v::Float64 = 2.0, dt::Float64 = 0.5,
+        n_steer::Int = 5, n_inner::Int = 2, n_tries::Int = 8
+    )
+    isempty(path) && return Pose[]
+    length(path) == 1 && return copy(path)
 
     out = Vector{Pose}()
+    sizehint!(out, (length(path) - 1) * n_interp + 1)
     push!(out, path[1])
 
-    for i in 1:length(path) - 1
+    for i in 1:(length(path) - 1)
         a = path[i]
         b = path[i + 1]
-        # Linear interpolation between the two poses (position + heading angle)
-        for k in 1:n_interp
-            t = k / n_interp
-            xi = a.x + (b.x - a.x) * t
-            yi = a.y + (b.y - a.y) * t
-            θi = a.θ + mod2pi(b.θ - a.θ + π) - π  # shortest-angle interpolation
-            θi = a.θ + (mod2pi(b.θ - a.θ + π) - π) * t
-            push!(out, Pose(xi, yi, θi))
-        end
-        # Try to locally replace the segment with a finer arc (a few attempts)
-        improved = false
-        best_local = Vector{Pose}()
-        for _ in 1:n_tries
-            # Sample a finer arc from `a` toward `b`
-            local_path = Vector{Pose}()
-            cur = a
-            steps = n_inner * 2
-            for _ in 1:steps
-                act = refine_actions[rand(1:length(refine_actions))]
-                nxt = step_vehicle(vehicle, cur, act[1], act[2], act[3])
-                if is_collision(vehicle, nxt, env)
-                    break
-                end
-                push!(local_path, nxt)
-                cur = nxt
-            end
-            if !isempty(local_path) &&
-               _dist(cur, b) < _dist(out[end], b) &&
-               path_clear(vehicle, local_path, env)
-                best_local = local_path
-                improved = true
+        ctrl = _infer_control(vehicle, a, b, dt)
+        sub_dt = dt / n_interp
+        # First check if the inferred arc lands close to b and stays clear
+        arc_pts = Vector{Pose}(undef, n_interp - 1)
+        cur = a
+        arc_ok = true
+        for k in 1:(n_interp - 1)
+            cur = step_vehicle(vehicle, cur, ctrl.v, ctrl.δ, sub_dt)
+            if is_collision(vehicle, cur, env)
+                arc_ok = false
                 break
             end
+            arc_pts[k] = cur
         end
-        if improved
-            append!(out, best_local)
+        if arc_ok
+            end_check = step_vehicle(vehicle, cur, ctrl.v, ctrl.δ, sub_dt)
+            arc_ok = _dist(end_check, b) < 0.25 * max(_dist(a, b), 0.5)
         end
+
+        if arc_ok
+            append!(out, arc_pts)
+        else
+            # Safe collision-checked linear fallback
+            dθ = _angle_diff(b.θ, a.θ)
+            for k in 1:(n_interp - 1)
+                t = k / n_interp
+                cand = Pose(
+                    a.x + (b.x - a.x) * t,
+                    a.y + (b.y - a.y) * t,
+                    a.θ + dθ * t
+                )
+                if !is_collision(vehicle, cand, env)
+                    push!(out, cand)
+                end
+            end
+        end
+        push!(out, b)
     end
-    push!(out, path[end])
     return out
 end

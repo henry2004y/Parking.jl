@@ -37,6 +37,7 @@ makedocs(;
         "English" => [
             "Home" => "index.md",
             "Scene planner" => "scene_planner.md",
+            "Garage Analysis" => "garage_analysis.md",
             "Walkthrough" => "walkthrough.md",
             "Examples" => [
                 "examples/index.md",
@@ -50,6 +51,7 @@ makedocs(;
         "中文" => [
             "首页" => "zh/index.md",
             "场景规划" => "zh/scene_planner.md",
+            "车库分析" => "zh/garage_analysis.md",
             "完整流程" => "zh/walkthrough.md",
             "示例" => [
                 "zh/examples/index.md",

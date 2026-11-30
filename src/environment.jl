@@ -31,7 +31,7 @@ function corners(r::Rectangle)
     hl = r.L / 2
     hw = r.W / 2
     local_pts = [(hl, hw), (hl, -hw), (-hl, -hw), (-hl, hw)]
-    out = Vector{Tuple{Float64,Float64}}(undef, 4)
+    out = Vector{Tuple{Float64, Float64}}(undef, 4)
     c = cos(r.θ)
     s = sin(r.θ)
     for (i, (lx, ly)) in enumerate(local_pts)
@@ -63,7 +63,7 @@ function spot_corners(spot::ParkingSpot)
     hl = spot.length / 2
     hw = spot.width / 2
     local_pts = [(hl, hw), (hl, -hw), (-hl, -hw), (-hl, hw)]
-    out = Vector{Tuple{Float64,Float64}}(undef, 4)
+    out = Vector{Tuple{Float64, Float64}}(undef, 4)
     cc = cos(c.θ)
     s = sin(c.θ)
     for (i, (lx, ly)) in enumerate(local_pts)
@@ -101,8 +101,10 @@ The full simulation environment.
 When `neighbor_spots` is omitted (the three-argument form) it is treated as an
 empty list.
 """
-function Environment(bounds::Rectangle, obstacles::Vector{Rectangle},
-                     spot::ParkingSpot)
+function Environment(
+        bounds::Rectangle, obstacles::Vector{Rectangle},
+        spot::ParkingSpot
+    )
     return Environment(bounds, obstacles, spot, ParkingSpot[])
 end
 
@@ -126,10 +128,12 @@ original `env`.
 """
 function with_clearance(env::Environment, clearance::Real)
     b = env.bounds
-    shrunk = Rectangle(b.cx, b.cy,
-                       max(b.L - 2clearance, 0.0),
-                       max(b.W - 2clearance, 0.0),
-                       b.θ)
+    shrunk = Rectangle(
+        b.cx, b.cy,
+        max(b.L - 2clearance, 0.0),
+        max(b.W - 2clearance, 0.0),
+        b.θ
+    )
     obstacles = [inflate_rect(o, clearance) for o in env.obstacles]
     return Environment(shrunk, obstacles, env.spot, env.neighbor_spots)
 end

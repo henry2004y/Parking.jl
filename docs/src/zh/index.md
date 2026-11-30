@@ -45,6 +45,7 @@ end
 
 - **[首页](index.md)** - 本页。
 - **[场景规划](scene_planner.md)** - 用代码或交互式工具规划。
+- **[车库分析](garage_analysis.md)** - 分析为什么车库驶离比泊入更容易，并可视化对比多种泊车策略。
 - **[完整流程](walkthrough.md)** - 带代码的端到端示例。
 - **[示例](examples/index.md)** - 可运行的示例。
 - **[API 参考](api.md)** - 完整的公开 API。
