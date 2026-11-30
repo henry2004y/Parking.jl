@@ -1,3 +1,10 @@
+# Julia manifests and coverage/profiling output
+Manifest*.toml
+*.jl.*.cov
+*.jl.cov
+*.jl.mem
+lcov.info
+
 # Generated documentation build output (DocumenterVitepress)
 docs/build/
 
