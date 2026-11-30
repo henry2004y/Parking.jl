@@ -1,10 +1,3 @@
-using Pkg
-
-# Make the parent package (Parking) available to the docs environment.
-Pkg.develop(PackageSpec(path = joinpath(@__DIR__, "..")))
-Pkg.activate(@__DIR__)
-Pkg.instantiate()
-
 using Documenter
 using DocumenterVitepress
 using Parking
@@ -19,8 +12,7 @@ DocMeta.setdocmeta!(
 # The documentation is bilingual. English lives at the repository root under
 # `docs/src/`; the Chinese translation lives under `docs/src/zh/`. A single
 # `makedocs` call builds both page trees, exposed as the "English" and "中文"
-# top-level sections of the sidebar. This keeps both languages in one site and
-# one deploy, and is the simplest robust setup for Documenter + DocumenterVitepress.
+# top-level sections of the sidebar.
 #
 # To add or update a page, edit the matching file in BOTH `docs/src/` (English)
 # and `docs/src/zh/` (Chinese) so the two languages stay in sync.
@@ -28,7 +20,7 @@ makedocs(;
     sitename = "Parking.jl",
     authors = "Parking contributors",
     format = DocumenterVitepress.MarkdownVitepress(;
-        repo = "github.com/henry2004y/Parking.jl",
+        repo = "https://github.com/henry2004y/Parking.jl",
         devbranch = "main",
         devurl = "dev",
     ),
@@ -40,27 +32,27 @@ makedocs(;
             "Garage Analysis" => "garage_analysis.md",
             "Walkthrough" => "walkthrough.md",
             "Examples" => [
-                "examples/index.md",
-                "examples/three_rows_parking.md",
-                "examples/perpendicular_parking.md",
-                "examples/perpendicular_nose_out.md",
-                "examples/parallel_parking.md",
+                joinpath("examples", "index.md"),
+                joinpath("examples", "three_rows_parking.md"),
+                joinpath("examples", "perpendicular_parking.md"),
+                joinpath("examples", "perpendicular_nose_out.md"),
+                joinpath("examples", "parallel_parking.md"),
             ],
             "API Reference" => "api.md",
         ],
         "中文" => [
-            "首页" => "zh/index.md",
-            "场景规划" => "zh/scene_planner.md",
-            "车库分析" => "zh/garage_analysis.md",
-            "完整流程" => "zh/walkthrough.md",
+            "首页" => joinpath("zh", "index.md"),
+            "场景规划" => joinpath("zh", "scene_planner.md"),
+            "车库分析" => joinpath("zh", "garage_analysis.md"),
+            "完整流程" => joinpath("zh", "walkthrough.md"),
             "示例" => [
-                "zh/examples/index.md",
-                "zh/examples/three_rows_parking.md",
-                "zh/examples/perpendicular_parking.md",
-                "zh/examples/perpendicular_nose_out.md",
-                "zh/examples/parallel_parking.md",
+                joinpath("zh", "examples", "index.md"),
+                joinpath("zh", "examples", "three_rows_parking.md"),
+                joinpath("zh", "examples", "perpendicular_parking.md"),
+                joinpath("zh", "examples", "perpendicular_nose_out.md"),
+                joinpath("zh", "examples", "parallel_parking.md"),
             ],
-            "API 参考" => "zh/api.md",
+            "API 参考" => joinpath("zh", "api.md"),
         ],
     ],
     checkdocs = :warn,
@@ -69,7 +61,7 @@ makedocs(;
 
 DocumenterVitepress.deploydocs(;
     repo = "github.com/henry2004y/Parking.jl",
-    target = joinpath(@__DIR__, "build"),
+    target = "build",
     branch = "gh-pages",
     devbranch = "main",
     push_preview = true,

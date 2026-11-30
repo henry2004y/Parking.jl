@@ -7,6 +7,8 @@ lcov.info
 
 # Generated documentation build output (DocumenterVitepress)
 docs/build/
+docs/node_modules/
+docs/package-lock.json
 
 # Documentation example output (GIFs written by docs/examples/*.jl)
 docs/examples/results/

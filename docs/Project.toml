@@ -1,8 +1,12 @@
 [deps]
 Documenter = "e30172f5-a6a5-5a46-863b-614d45cd2de4"
 DocumenterVitepress = "4710194d-e776-4893-9690-8d956a29c365"
+Parking = "1a2b3c4d-5e6f-7081-9203-a4b5c6d7e8f9"
+
+[sources]
+Parking = {path = ".."}
 
 [compat]
-Documenter = "1"
-DocumenterVitepress = "0.2"
-julia = "1.9"
+Documenter = "1.20"
+DocumenterVitepress = "0.3.10"
+julia = "1.11"
